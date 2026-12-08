@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	storageDateLayout = "2006-01-02" // как дата хранится в базе (ISO, сортируется корректно)
-	displayDateLayout = "02-01-2006" // как дату присылает и видит клиент (ДД-ММ-ГГГГ)
+	storageDateLayout = "2006-01-02"
+	displayDateLayout = "02-01-2006"
 )
 
 func toStorageDate(displayDate string) (string, error) {
@@ -38,6 +38,7 @@ type Expense struct {
 	Category      string  `json:"category"`
 	Date          string  `json:"date"`
 	PaymentMethod string  `json:"payment_method"`
+	Comment       string  `json:"comment"`
 }
 
 type Summary struct {
@@ -85,7 +86,7 @@ func buildFilter(r *http.Request) (string, []any) {
 
 func getExpenses(w http.ResponseWriter, r *http.Request) {
 	condition, args := buildFilter(r)
-	query := "SELECT id, amount, category, date, payment_method FROM expenses" + condition + " ORDER BY date DESC"
+	query := "SELECT id, amount, category, date, payment_method, comment FROM expenses" + condition + " ORDER BY date DESC"
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -97,7 +98,7 @@ func getExpenses(w http.ResponseWriter, r *http.Request) {
 	expenses := []Expense{}
 	for rows.Next() {
 		var e Expense
-		rows.Scan(&e.ID, &e.Amount, &e.Category, &e.Date, &e.PaymentMethod)
+		rows.Scan(&e.ID, &e.Amount, &e.Category, &e.Date, &e.PaymentMethod, &e.Comment)
 		if displayDate, err := toDisplayDate(e.Date); err == nil {
 			e.Date = displayDate
 		}
@@ -144,8 +145,8 @@ func addExpense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := db.Exec("INSERT INTO expenses (amount, category, date, payment_method) VALUES (?, ?, ?, ?)",
-		e.Amount, e.Category, storageDate, e.PaymentMethod)
+	result, err := db.Exec("INSERT INTO expenses (amount, category, date, payment_method, comment) VALUES (?, ?, ?, ?, ?)",
+		e.Amount, e.Category, storageDate, e.PaymentMethod, e.Comment)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -179,8 +180,8 @@ func updateExpense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := db.Exec("UPDATE expenses SET amount = ?, category = ?, date = ?, payment_method = ? WHERE id = ?",
-		e.Amount, e.Category, storageDate, e.PaymentMethod, id)
+	result, err := db.Exec("UPDATE expenses SET amount = ?, category = ?, date = ?, payment_method = ?, comment = ? WHERE id = ?",
+		e.Amount, e.Category, storageDate, e.PaymentMethod, e.Comment, id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -236,7 +237,8 @@ func main() {
 		amount REAL NOT NULL,
 		category TEXT NOT NULL,
 		date TEXT NOT NULL,
-		payment_method TEXT NOT NULL
+		payment_method TEXT NOT NULL,
+		comment TEXT NOT NULL DEFAULT ''
 	)`)
 
 	mux := http.NewServeMux()
