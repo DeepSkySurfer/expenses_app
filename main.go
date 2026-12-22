@@ -41,9 +41,31 @@ type Expense struct {
 	Comment       string  `json:"comment"`
 }
 
+type Income struct {
+	ID            int     `json:"id"`
+	Amount        float64 `json:"amount"`
+	Date          string  `json:"date"`
+	Source        string  `json:"source"`
+	PaymentMethod string  `json:"payment_method"`
+	Comment       string  `json:"comment"`
+}
+
 type Summary struct {
 	Total      float64            `json:"total"`
 	ByCategory map[string]float64 `json:"by_category"`
+}
+
+type PaymentBalance struct {
+	TotalExpenses float64 `json:"total_expenses"`
+	TotalIncomes  float64 `json:"total_incomes"`
+	Balance       float64 `json:"balance"`
+}
+
+type Overview struct {
+	TotalExpenses   float64                   `json:"total_expenses"`
+	TotalIncomes    float64                   `json:"total_incomes"`
+	Balance         float64                   `json:"balance"`
+	ByPaymentMethod map[string]PaymentBalance `json:"by_payment_method"`
 }
 
 var db *sql.DB
@@ -61,13 +83,31 @@ func validateExpense(e Expense) error {
 	return nil
 }
 
-func buildFilter(r *http.Request) (string, []any) {
+func validateIncome(i Income) error {
+	if i.Amount <= 0 {
+		return fmt.Errorf("сумма должна быть больше нуля")
+	}
+	if i.Source == "" {
+		return fmt.Errorf("источник не может быть пустым")
+	}
+	if i.PaymentMethod != "наличные" && i.PaymentMethod != "карта" {
+		return fmt.Errorf("способ оплаты должен быть «наличные» или «карта»")
+	}
+	return nil
+}
+
+// buildFilter собирает условие WHERE по query-параметрам.
+// fieldParam — имя колонки/параметра для точного совпадения
+// ("category" для трат, "source" для приходов); это значение
+// задаём мы сами в коде, а не берём от клиента, так что
+// опасности SQL-инъекции здесь нет.
+func buildFilter(r *http.Request, fieldParam string) (string, []any) {
 	condition := " WHERE 1=1"
 	args := []any{}
 
-	if category := r.URL.Query().Get("category"); category != "" {
-		condition += " AND category = ?"
-		args = append(args, category)
+	if value := r.URL.Query().Get(fieldParam); value != "" {
+		condition += " AND " + fieldParam + " = ?"
+		args = append(args, value)
 	}
 	if from := r.URL.Query().Get("from"); from != "" {
 		if storageFrom, err := toStorageDate(from); err == nil {
@@ -85,7 +125,7 @@ func buildFilter(r *http.Request) (string, []any) {
 }
 
 func getExpenses(w http.ResponseWriter, r *http.Request) {
-	condition, args := buildFilter(r)
+	condition, args := buildFilter(r, "category")
 	query := "SELECT id, amount, category, date, payment_method, comment FROM expenses" + condition + " ORDER BY date DESC"
 
 	rows, err := db.Query(query, args...)
@@ -108,7 +148,7 @@ func getExpenses(w http.ResponseWriter, r *http.Request) {
 }
 
 func getSummary(w http.ResponseWriter, r *http.Request) {
-	condition, args := buildFilter(r)
+	condition, args := buildFilter(r, "category")
 	query := "SELECT category, amount FROM expenses" + condition
 
 	rows, err := db.Query(query, args...)
@@ -127,6 +167,74 @@ func getSummary(w http.ResponseWriter, r *http.Request) {
 		summary.ByCategory[category] += amount
 	}
 	json.NewEncoder(w).Encode(summary)
+}
+
+func getIncomes(w http.ResponseWriter, r *http.Request) {
+	condition, args := buildFilter(r, "source")
+	query := "SELECT id, amount, date, source, payment_method, comment FROM incomes" + condition + " ORDER BY date DESC"
+
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	incomes := []Income{}
+	for rows.Next() {
+		var i Income
+		rows.Scan(&i.ID, &i.Amount, &i.Date, &i.Source, &i.PaymentMethod, &i.Comment)
+		if displayDate, err := toDisplayDate(i.Date); err == nil {
+			i.Date = displayDate
+		}
+		incomes = append(incomes, i)
+	}
+	json.NewEncoder(w).Encode(incomes)
+}
+
+func getOverview(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	year := now.Year()
+	month := int(now.Month())
+
+	if y := r.URL.Query().Get("year"); y != "" {
+		if parsed, err := strconv.Atoi(y); err == nil {
+			year = parsed
+		}
+	}
+	if m := r.URL.Query().Get("month"); m != "" {
+		if parsed, err := strconv.Atoi(m); err == nil {
+			month = parsed
+		}
+	}
+
+	start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 1, -1)
+
+	startStr := start.Format(storageDateLayout)
+	endStr := end.Format(storageDateLayout)
+
+	overview := Overview{ByPaymentMethod: map[string]PaymentBalance{}}
+
+	for _, method := range []string{"наличные", "карта"} {
+		var totalExpenses, totalIncomes float64
+		db.QueryRow("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE date >= ? AND date <= ? AND payment_method = ?",
+			startStr, endStr, method).Scan(&totalExpenses)
+		db.QueryRow("SELECT COALESCE(SUM(amount), 0) FROM incomes WHERE date >= ? AND date <= ? AND payment_method = ?",
+			startStr, endStr, method).Scan(&totalIncomes)
+
+		overview.ByPaymentMethod[method] = PaymentBalance{
+			TotalExpenses: totalExpenses,
+			TotalIncomes:  totalIncomes,
+			Balance:       totalIncomes - totalExpenses,
+		}
+
+		overview.TotalExpenses += totalExpenses
+		overview.TotalIncomes += totalIncomes
+	}
+	overview.Balance = overview.TotalIncomes - overview.TotalExpenses
+
+	json.NewEncoder(w).Encode(overview)
 }
 
 func addExpense(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +264,35 @@ func addExpense(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(e)
+}
+
+func addIncome(w http.ResponseWriter, r *http.Request) {
+	var i Income
+	if err := json.NewDecoder(r.Body).Decode(&i); err != nil {
+		http.Error(w, "Некорректный JSON", http.StatusBadRequest)
+		return
+	}
+	if err := validateIncome(i); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	storageDate, err := toStorageDate(i.Date)
+	if err != nil {
+		http.Error(w, "Неверный формат даты, используйте ДД-ММ-ГГГГ", http.StatusBadRequest)
+		return
+	}
+
+	result, err := db.Exec("INSERT INTO incomes (amount, date, source, payment_method, comment) VALUES (?, ?, ?, ?, ?)",
+		i.Amount, storageDate, i.Source, i.PaymentMethod, i.Comment)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	id, _ := result.LastInsertId()
+	i.ID = int(id)
+
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(i)
 }
 
 func updateExpense(w http.ResponseWriter, r *http.Request) {
@@ -197,6 +334,45 @@ func updateExpense(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(e)
 }
 
+func updateIncome(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Некорректный id", http.StatusBadRequest)
+		return
+	}
+
+	var i Income
+	if err := json.NewDecoder(r.Body).Decode(&i); err != nil {
+		http.Error(w, "Некорректный JSON", http.StatusBadRequest)
+		return
+	}
+	if err := validateIncome(i); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	storageDate, err := toStorageDate(i.Date)
+	if err != nil {
+		http.Error(w, "Неверный формат даты, используйте ДД-ММ-ГГГГ", http.StatusBadRequest)
+		return
+	}
+
+	result, err := db.Exec("UPDATE incomes SET amount = ?, date = ?, source = ?, payment_method = ?, comment = ? WHERE id = ?",
+		i.Amount, storageDate, i.Source, i.PaymentMethod, i.Comment, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	rowsAffected, _ := result.RowsAffected()
+	if rowsAffected == 0 {
+		http.Error(w, "Приход не найден", http.StatusNotFound)
+		return
+	}
+
+	i.ID = id
+	json.NewEncoder(w).Encode(i)
+}
+
 func deleteExpense(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -204,6 +380,16 @@ func deleteExpense(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db.Exec("DELETE FROM expenses WHERE id = ?", id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func deleteIncome(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Некорректный id", http.StatusBadRequest)
+		return
+	}
+	db.Exec("DELETE FROM incomes WHERE id = ?", id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -224,6 +410,23 @@ func getCategories(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(categories)
 }
 
+func getSources(w http.ResponseWriter, r *http.Request) {
+	rows, err := db.Query("SELECT DISTINCT source FROM incomes ORDER BY source")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	sources := []string{}
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		sources = append(sources, s)
+	}
+	json.NewEncoder(w).Encode(sources)
+}
+
 func main() {
 	var err error
 	db, err = sql.Open("sqlite", "expenses.db")
@@ -241,6 +444,15 @@ func main() {
 		comment TEXT NOT NULL DEFAULT ''
 	)`)
 
+	db.Exec(`CREATE TABLE IF NOT EXISTS incomes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		amount REAL NOT NULL,
+		date TEXT NOT NULL,
+		source TEXT NOT NULL,
+		payment_method TEXT NOT NULL,
+		comment TEXT NOT NULL DEFAULT ''
+	)`)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /expenses", getExpenses)
 	mux.HandleFunc("POST /expenses", addExpense)
@@ -249,6 +461,14 @@ func main() {
 	mux.HandleFunc("GET /categories", getCategories)
 	mux.HandleFunc("GET /summary", getSummary)
 
-	fmt.Println("Сервер запущен: http://localhost:8080")
+	mux.HandleFunc("GET /incomes", getIncomes)
+	mux.HandleFunc("POST /incomes", addIncome)
+	mux.HandleFunc("PUT /incomes/{id}", updateIncome)
+	mux.HandleFunc("DELETE /incomes/{id}", deleteIncome)
+	mux.HandleFunc("GET /sources", getSources)
+
+	mux.HandleFunc("GET /overview", getOverview)
+
+	fmt.Println("Сервер слушает localhost:8080 (эндпоинты: /expenses, /incomes, /categories, /sources, /summary, /overview)")
 	http.ListenAndServe(":8080", mux)
 }
