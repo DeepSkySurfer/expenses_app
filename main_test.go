@@ -86,6 +86,27 @@ func TestBuildFilter(t *testing.T) {
 			wantCondition: " WHERE 1=1 AND source = ?",
 			wantArgs:      []any{"Зарплата"},
 		},
+		{
+			name:          "способ оплаты",
+			url:           "/expenses?payment_method=карта",
+			fieldParam:    "category",
+			wantCondition: " WHERE 1=1 AND payment_method = ?",
+			wantArgs:      []any{"карта"},
+		},
+		{
+			name:          "месяц и год вместо from/to",
+			url:           "/expenses?month=12&year=2026",
+			fieldParam:    "category",
+			wantCondition: " WHERE 1=1 AND date >= ? AND date <= ?",
+			wantArgs:      []any{"2026-12-01", "2026-12-31"},
+		},
+		{
+			name:          "from/to приоритетнее month/year",
+			url:           "/expenses?month=1&year=2000&from=01-12-2026&to=31-12-2026",
+			fieldParam:    "category",
+			wantCondition: " WHERE 1=1 AND date >= ? AND date <= ?",
+			wantArgs:      []any{"2026-12-01", "2026-12-31"},
+		},
 	}
 
 	for _, tt := range tests {

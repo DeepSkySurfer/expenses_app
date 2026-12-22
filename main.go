@@ -101,6 +101,13 @@ func validateIncome(i Income) error {
 // ("category" для трат, "source" для приходов); это значение
 // задаём мы сами в коде, а не берём от клиента, так что
 // опасности SQL-инъекции здесь нет.
+//
+// Поддерживаемые query-параметры:
+//   - <fieldParam> (category/source) — точное совпадение
+//   - payment_method — точное совпадение ("наличные" или "карта")
+//   - from, to — диапазон дат в формате ДД-ММ-ГГГГ
+//   - month, year — тот же диапазон дат, но одним месяцем целиком
+//     (как у /overview); используется, только если from/to не заданы
 func buildFilter(r *http.Request, fieldParam string) (string, []any) {
 	condition := " WHERE 1=1"
 	args := []any{}
@@ -109,19 +116,51 @@ func buildFilter(r *http.Request, fieldParam string) (string, []any) {
 		condition += " AND " + fieldParam + " = ?"
 		args = append(args, value)
 	}
-	if from := r.URL.Query().Get("from"); from != "" {
+
+	if method := r.URL.Query().Get("payment_method"); method != "" {
+		condition += " AND payment_method = ?"
+		args = append(args, method)
+	}
+
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+
+	// Удобный способ выбрать целый месяц без ручного подсчёта from/to:
+	// ?month=12&year=2026 — так же, как у /overview.
+	if from == "" && to == "" {
+		monthStr := r.URL.Query().Get("month")
+		yearStr := r.URL.Query().Get("year")
+		if monthStr != "" && yearStr != "" {
+			month, errM := strconv.Atoi(monthStr)
+			year, errY := strconv.Atoi(yearStr)
+			if errM == nil && errY == nil {
+				start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
+				end := start.AddDate(0, 1, -1)
+				from = start.Format(displayDateLayout)
+				to = end.Format(displayDateLayout)
+			}
+		}
+	}
+
+	if from != "" {
 		if storageFrom, err := toStorageDate(from); err == nil {
 			condition += " AND date >= ?"
 			args = append(args, storageFrom)
 		}
 	}
-	if to := r.URL.Query().Get("to"); to != "" {
+	if to != "" {
 		if storageTo, err := toStorageDate(to); err == nil {
 			condition += " AND date <= ?"
 			args = append(args, storageTo)
 		}
 	}
 	return condition, args
+}
+
+// writeJSON выставляет корректный Content-Type перед отправкой JSON-ответа.
+// Это нужно вызывать до w.WriteHeader(...), если код статуса отличается от 200.
+func writeJSON(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 }
 
 func getExpenses(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +183,7 @@ func getExpenses(w http.ResponseWriter, r *http.Request) {
 		}
 		expenses = append(expenses, e)
 	}
+	writeJSON(w)
 	json.NewEncoder(w).Encode(expenses)
 }
 
@@ -166,6 +206,7 @@ func getSummary(w http.ResponseWriter, r *http.Request) {
 		summary.Total += amount
 		summary.ByCategory[category] += amount
 	}
+	writeJSON(w)
 	json.NewEncoder(w).Encode(summary)
 }
 
@@ -189,6 +230,7 @@ func getIncomes(w http.ResponseWriter, r *http.Request) {
 		}
 		incomes = append(incomes, i)
 	}
+	writeJSON(w)
 	json.NewEncoder(w).Encode(incomes)
 }
 
@@ -234,6 +276,7 @@ func getOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	overview.Balance = overview.TotalIncomes - overview.TotalExpenses
 
+	writeJSON(w)
 	json.NewEncoder(w).Encode(overview)
 }
 
@@ -262,6 +305,7 @@ func addExpense(w http.ResponseWriter, r *http.Request) {
 	id, _ := result.LastInsertId()
 	e.ID = int(id)
 
+	writeJSON(w)
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(e)
 }
@@ -291,6 +335,7 @@ func addIncome(w http.ResponseWriter, r *http.Request) {
 	id, _ := result.LastInsertId()
 	i.ID = int(id)
 
+	writeJSON(w)
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(i)
 }
@@ -331,6 +376,7 @@ func updateExpense(w http.ResponseWriter, r *http.Request) {
 	}
 
 	e.ID = id
+	writeJSON(w)
 	json.NewEncoder(w).Encode(e)
 }
 
@@ -370,6 +416,7 @@ func updateIncome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	i.ID = id
+	writeJSON(w)
 	json.NewEncoder(w).Encode(i)
 }
 
@@ -407,6 +454,7 @@ func getCategories(w http.ResponseWriter, r *http.Request) {
 		rows.Scan(&c)
 		categories = append(categories, c)
 	}
+	writeJSON(w)
 	json.NewEncoder(w).Encode(categories)
 }
 
@@ -424,6 +472,7 @@ func getSources(w http.ResponseWriter, r *http.Request) {
 		rows.Scan(&s)
 		sources = append(sources, s)
 	}
+	writeJSON(w)
 	json.NewEncoder(w).Encode(sources)
 }
 
